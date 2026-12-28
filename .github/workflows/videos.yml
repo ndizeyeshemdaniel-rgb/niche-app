@@ -1,0 +1,84 @@
+name: Update videos from YouTube
+on:
+  schedule:
+    - cron: "17 */3 * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+  pages: write
+concurrency: update-videos
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Look for new videos and shorts
+        run: |
+          cat > /tmp/update.py <<'PY'
+          import datetime, json, re, time, urllib.request
+          import xml.etree.ElementTree as ET
+          FEED = "https://www.youtube.com/feeds/videos.xml?channel_id=UCjoUYTF3hLNNHVzEFzK4qOQ"
+          A, Y = "{http://www.w3.org/2005/Atom}", "{http://www.youtube.com/xml/schemas/2015}"
+          RULES = {
+              "ai": r"\bAI\b|chatbot|artificial intelligence",
+              "kid": r"\b(yr|yrs|year|years)[ -]old\b|\bkids?\b|high school",
+              "pay": r"cashless|fintech|mobile money|payment",
+              "job": r"career|\bjobs?\b|intern|workplace|future of work|skills",
+              "inv": r"\bIoT\b|smart|automated|drone|\bUAV\b|robot|kiosk|virtual reality|prototype",
+              "biz": r"business|entrepreneur|market|invest|start-?up",
+          }
+          def clean(t):
+              short = re.sub(r"#\w+", "", t)
+              if len(short.strip(" -|.")) < 4:
+                  short = t.replace("#", "")
+              short = re.sub(r"\s*(\|+|-)\s*The Niche\s*$", "", short.strip(), flags=re.I)
+              return re.sub(r"\s+", " ", short).strip(" |") or "The Niche video"
+          xml = None
+          for n in range(4):
+              try:
+                  q = urllib.request.Request(FEED, headers={"User-Agent": "Mozilla/5.0"})
+                  xml = urllib.request.urlopen(q, timeout=30).read()
+                  break
+              except Exception as e:
+                  print("Try", n + 1, "failed:", e)
+                  time.sleep(15)
+          data = json.load(open("videos.json", encoding="utf-8"))
+          known = {v["id"] for v in data["videos"]} | set(data.get("hide", []))
+          new = []
+          if xml is None:
+              print("::warning::YouTube did not answer. It will be tried again at the next check.")
+          else:
+              for e in ET.fromstring(xml).iter(A + "entry"):
+                  vid, raw = e.findtext(Y + "videoId"), e.findtext(A + "title") or ""
+                  if not vid or vid in known:
+                      continue
+                  link = e.find(A + "link")
+                  short = "/shorts/" in (link.get("href", "") if link is not None else "") or "#shorts" in raw.lower()
+                  topics = (["short"] if short else []) + [k for k, p in RULES.items() if re.search(p, raw, re.I if k != "ai" else 0)]
+                  new.append((e.findtext(A + "published") or "", {"id": vid, "title": clean(raw), "topics": " ".join(topics)}))
+          new.sort(key=lambda x: x[0], reverse=True)
+          today = datetime.date.today()
+          stale = (today - datetime.date.fromisoformat(data.get("checked", "2000-01-01"))).days >= 30
+          if new or stale:
+              data["videos"] = [v for _, v in new] + data["videos"]
+              data["checked"] = today.isoformat()
+              rows = ",\n".join("  " + json.dumps(v, ensure_ascii=False) for v in data["videos"])
+              with open("videos.json", "w", encoding="utf-8") as f:
+                  f.write('{\n "checked": %s,\n "hide": %s,\n "videos": [\n%s\n ]\n}\n' % (json.dumps(data["checked"]), json.dumps(data.get("hide", [])), rows))
+          print("New videos added:", len(new))
+          for _, v in new:
+              print("-", v["title"])
+          PY
+          python3 /tmp/update.py
+      - name: Save the list and refresh the app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git diff --quiet -- videos.json; then echo "Nothing new"; exit 0; fi
+          git config user.name "The Niche auto-update"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add videos.json
+          git commit -m "Update videos from YouTube"
+          git pull --rebase
+          git push
+          gh api -X POST "repos/$GITHUB_REPOSITORY/pages/builds" || echo "::warning::Saved, but the app refresh could not be requested."
